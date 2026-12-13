@@ -8,6 +8,7 @@
 #define LOG_TAG "android.hardware.biometrics.fingerprint-service.xiaomi"
 
 #include <chrono>
+#include <condition_variable>
 #include <mutex>
 
 #include <aidl/android/hardware/biometrics/fingerprint/BnSession.h>
@@ -63,7 +64,7 @@ class Session : public BnSession {
     ndk::ScopedAStatus onPointerCancelWithContext(const PointerContext& context) override;
     ndk::ScopedAStatus setIgnoreDisplayTouches(bool shouldIgnore) override;
 
-    ndk::ScopedAStatus cancel();
+    ndk::ScopedAStatus cancel(uint64_t opId);
     binder_status_t linkToDeath(AIBinder* binder);
     bool isClosed();
     void notify(const fingerprint_msg_t* msg);
@@ -78,7 +79,9 @@ class Session : public BnSession {
     static AcquiredInfo VendorAcquiredFilter(int32_t info, int32_t* vendorCode);
 
     bool checkSensorLockout();
-    bool consumeReportedCancel();
+    uint64_t startOperation();
+    void endOperation(uint64_t opId);
+    void endActiveOperation();
     void clearLockout(bool clearAttemptCounter);
     void startLockoutTimer(int64_t timeout);
     void lockoutTimerExpired();
@@ -87,10 +90,12 @@ class Session : public BnSession {
     bool mIsLockoutTimerStarted = false;
     bool mIsLockoutTimerAborted = false;
 
-    // Cancels whose CANCELED was already reported by cancel(), see consumeReportedCancel().
-    std::mutex mCancelLock;
-    int mReportedCancels = 0;
-    std::chrono::steady_clock::time_point mLastReportedCancel;
+    // The operation a CancellationSignal refers to, see cancel().
+    std::mutex mOpLock;
+    std::condition_variable mCancelCv;
+    uint64_t mNextOpId = 0;
+    uint64_t mActiveOpId = 0;
+    uint64_t mCancelingOpId = 0;
 
     // The user ID for which this session was created.
     int32_t mUserId;

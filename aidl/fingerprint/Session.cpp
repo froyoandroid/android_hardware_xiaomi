@@ -13,6 +13,10 @@
 
 namespace aidl::android::hardware::biometrics::fingerprint {
 
+// Well above the 20-60 ms the library takes to stop a capture, well below the 3 s the framework
+// waits for CANCELED.
+static constexpr auto kCancelTimeout = std::chrono::milliseconds(500);
+
 void onClientDeath(void* cookie) {
     ALOGI("FingerprintService has died");
     Session* session = static_cast<Session*>(cookie);
@@ -54,26 +58,37 @@ ndk::ScopedAStatus Session::enroll(const HardwareAuthToken& hat,
                                    std::shared_ptr<ICancellationSignal>* out) {
     hw_auth_token_t authToken;
     translate(hat, authToken);
+    uint64_t opId = startOperation();
     int error = mDevice->enroll(mDevice, &authToken, mUserId, 60);
     if (error) {
         ALOGE("enroll failed: %d", error);
+        endOperation(opId);
+        opId = 0;
         mCb->onError(Error::UNABLE_TO_PROCESS, error);
     }
 
-    *out = SharedRefBase::make<CancellationSignal>(this);
+    *out = SharedRefBase::make<CancellationSignal>(this, opId);
     return ndk::ScopedAStatus::ok();
 }
 
 ndk::ScopedAStatus Session::authenticate(int64_t operationId,
                                          std::shared_ptr<ICancellationSignal>* out) {
-    checkSensorLockout();
+    if (checkSensorLockout()) {
+        // The lockout callback ends the operation.
+        *out = SharedRefBase::make<CancellationSignal>(this, 0);
+        return ndk::ScopedAStatus::ok();
+    }
+
+    uint64_t opId = startOperation();
     int error = mDevice->authenticate(mDevice, operationId, mUserId);
     if (error) {
         ALOGE("authenticate failed: %d", error);
+        endOperation(opId);
+        opId = 0;
         mCb->onError(Error::UNABLE_TO_PROCESS, error);
     }
 
-    *out = SharedRefBase::make<CancellationSignal>(this);
+    *out = SharedRefBase::make<CancellationSignal>(this, opId);
     return ndk::ScopedAStatus::ok();
 }
 
@@ -81,7 +96,7 @@ ndk::ScopedAStatus Session::detectInteraction(std::shared_ptr<ICancellationSigna
     ALOGD("Detect interaction is not supported");
     mCb->onError(Error::UNABLE_TO_PROCESS, 0 /* vendorCode */);
 
-    *out = SharedRefBase::make<CancellationSignal>(this);
+    *out = SharedRefBase::make<CancellationSignal>(this, 0);
     return ndk::ScopedAStatus::ok();
 }
 
@@ -187,24 +202,44 @@ ndk::ScopedAStatus Session::setIgnoreDisplayTouches(bool /*shouldIgnore*/) {
     return ndk::ScopedAStatus::ok();
 }
 
-ndk::ScopedAStatus Session::cancel() {
+// The framework starts its next operation as soon as it gets CANCELED, and right away when the
+// device goes to sleep, as keyguard restarts authentication. The Goodix library of agate reports
+// CANCELED itself: from within cancel() when no capture is running, or once the capture has stopped
+// in the TEE (20-60 ms later) when one is. Reporting CANCELED earlier let the next operation reach
+// the library while it was still stopping the previous one, and the late CANCELED then ended the new
+// operation, so a finger on the sensor reached nobody until the screen was turned on. Wait for the
+// library to stop, then report exactly one CANCELED. ICancellationSignal is oneway, so an error
+// status would never reach the framework: report CANCELED even if the library fails to cancel.
+// Canceling an operation that has already ended does nothing.
+ndk::ScopedAStatus Session::cancel(uint64_t opId) {
+    {
+        std::lock_guard<std::mutex> lock(mOpLock);
+        if (opId == 0 || opId != mActiveOpId) {
+            return ndk::ScopedAStatus::ok();
+        }
+        mActiveOpId = 0;
+        mCancelingOpId = opId;
+    }
+
     if (mUdfpsHandler) {
         mUdfpsHandler->cancel();
     }
 
     int ret = mDevice->cancel(mDevice);
-
-    if (ret == 0) {
-        {
-            std::lock_guard<std::mutex> lock(mCancelLock);
-            mReportedCancels++;
-            mLastReportedCancel = std::chrono::steady_clock::now();
-        }
-        mCb->onError(Error::CANCELED, 0 /* vendorCode */);
-        return ndk::ScopedAStatus::ok();
+    if (ret) {
+        ALOGE("cancel failed: %d", ret);
     }
 
-    return ndk::ScopedAStatus::fromServiceSpecificError(ret);
+    {
+        std::unique_lock<std::mutex> lock(mOpLock);
+        if (!mCancelCv.wait_for(lock, kCancelTimeout, [&] { return mCancelingOpId != opId; })) {
+            ALOGW("cancel: the vendor library reported no CANCELED");
+            mCancelingOpId = 0;
+        }
+    }
+
+    mCb->onError(Error::CANCELED, 0 /* vendorCode */);
+    return ndk::ScopedAStatus::ok();
 }
 
 ndk::ScopedAStatus Session::close() {
@@ -302,22 +337,22 @@ bool Session::checkSensorLockout() {
     return false;
 }
 
-// cancel() reports CANCELED as soon as the vendor library accepts the cancel. A vendor library that
-// also reports CANCELED does it only once the operation has stopped (20-60 ms later with the Goodix
-// library of agate), and the framework may have started the next operation in between: when the
-// device goes to sleep it cancels the keyguard authentication and restarts it right away. That
-// second CANCELED then ends the new operation in the framework, while the vendor library keeps
-// authenticating, so touches on the sensor reach no client until the screen is turned on.
-bool Session::consumeReportedCancel() {
-    std::lock_guard<std::mutex> lock(mCancelLock);
-    if (mReportedCancels == 0) return false;
-    if (std::chrono::steady_clock::now() - mLastReportedCancel > std::chrono::seconds(1)) {
-        // The vendor library does not report CANCELED itself; this one is a new error.
-        mReportedCancels = 0;
-        return false;
+uint64_t Session::startOperation() {
+    std::lock_guard<std::mutex> lock(mOpLock);
+    mActiveOpId = ++mNextOpId;
+    return mActiveOpId;
+}
+
+void Session::endOperation(uint64_t opId) {
+    std::lock_guard<std::mutex> lock(mOpLock);
+    if (mActiveOpId == opId) {
+        mActiveOpId = 0;
     }
-    mReportedCancels--;
-    return true;
+}
+
+void Session::endActiveOperation() {
+    std::lock_guard<std::mutex> lock(mOpLock);
+    mActiveOpId = 0;
 }
 
 void Session::clearLockout(bool clearAttemptCounter) {
@@ -349,9 +384,19 @@ void Session::notify(const fingerprint_msg_t* msg) {
             int32_t vendorCode = 0;
             Error result = VendorErrorFilter(msg->data.error, &vendorCode);
             ALOGD("onError(%hhd, %d)", result, vendorCode);
-            if (result == Error::CANCELED && consumeReportedCancel()) {
-                ALOGD("Dropping the CANCELED of an already reported cancel");
-                break;
+            {
+                std::lock_guard<std::mutex> lock(mOpLock);
+                if (mCancelingOpId) {
+                    // The canceled operation has stopped, cancel() reports it.
+                    mCancelingOpId = 0;
+                    mCancelCv.notify_all();
+                    break;
+                }
+                if (result == Error::CANCELED && !mActiveOpId) {
+                    ALOGD("Dropping CANCELED without an operation");
+                    break;
+                }
+                mActiveOpId = 0;
             }
             mCb->onError(result, vendorCode);
         } break;
@@ -373,6 +418,9 @@ void Session::notify(const fingerprint_msg_t* msg) {
         case FINGERPRINT_TEMPLATE_ENROLLING: {
             ALOGD("onEnrollResult(fid=%d, gid=%d, rem=%d)", msg->data.enroll.finger.fid,
                   msg->data.enroll.finger.gid, msg->data.enroll.samples_remaining);
+            if (msg->data.enroll.samples_remaining == 0) {
+                endActiveOperation();
+            }
             mCb->onEnrollmentProgress(msg->data.enroll.finger.fid,
                                       msg->data.enroll.samples_remaining);
         } break;
@@ -391,6 +439,7 @@ void Session::notify(const fingerprint_msg_t* msg) {
                 HardwareAuthToken authToken;
                 translate(hat, authToken);
 
+                endActiveOperation();
                 if (mUdfpsHandler) {
                     mUdfpsHandler->onAuthenticationSucceeded();
                 }
@@ -402,7 +451,9 @@ void Session::notify(const fingerprint_msg_t* msg) {
                 }
                 mCb->onAuthenticationFailed();
                 mLockoutTracker.addFailedAttempt();
-                checkSensorLockout();
+                if (checkSensorLockout()) {
+                    endActiveOperation();
+                }
             }
         } break;
         case FINGERPRINT_TEMPLATE_ENUMERATING: {
