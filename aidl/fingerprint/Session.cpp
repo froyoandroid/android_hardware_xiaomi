@@ -195,6 +195,11 @@ ndk::ScopedAStatus Session::cancel() {
     int ret = mDevice->cancel(mDevice);
 
     if (ret == 0) {
+        {
+            std::lock_guard<std::mutex> lock(mCancelLock);
+            mReportedCancels++;
+            mLastReportedCancel = std::chrono::steady_clock::now();
+        }
         mCb->onError(Error::CANCELED, 0 /* vendorCode */);
         return ndk::ScopedAStatus::ok();
     }
@@ -297,6 +302,24 @@ bool Session::checkSensorLockout() {
     return false;
 }
 
+// cancel() reports CANCELED as soon as the vendor library accepts the cancel. A vendor library that
+// also reports CANCELED does it only once the operation has stopped (20-60 ms later with the Goodix
+// library of agate), and the framework may have started the next operation in between: when the
+// device goes to sleep it cancels the keyguard authentication and restarts it right away. That
+// second CANCELED then ends the new operation in the framework, while the vendor library keeps
+// authenticating, so touches on the sensor reach no client until the screen is turned on.
+bool Session::consumeReportedCancel() {
+    std::lock_guard<std::mutex> lock(mCancelLock);
+    if (mReportedCancels == 0) return false;
+    if (std::chrono::steady_clock::now() - mLastReportedCancel > std::chrono::seconds(1)) {
+        // The vendor library does not report CANCELED itself; this one is a new error.
+        mReportedCancels = 0;
+        return false;
+    }
+    mReportedCancels--;
+    return true;
+}
+
 void Session::clearLockout(bool clearAttemptCounter) {
     mLockoutTracker.reset(clearAttemptCounter);
     mCb->onLockoutCleared();
@@ -326,6 +349,10 @@ void Session::notify(const fingerprint_msg_t* msg) {
             int32_t vendorCode = 0;
             Error result = VendorErrorFilter(msg->data.error, &vendorCode);
             ALOGD("onError(%hhd, %d)", result, vendorCode);
+            if (result == Error::CANCELED && consumeReportedCancel()) {
+                ALOGD("Dropping the CANCELED of an already reported cancel");
+                break;
+            }
             mCb->onError(result, vendorCode);
         } break;
         case FINGERPRINT_ACQUIRED: {

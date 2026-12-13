@@ -7,6 +7,9 @@
 #pragma once
 #define LOG_TAG "android.hardware.biometrics.fingerprint-service.xiaomi"
 
+#include <chrono>
+#include <mutex>
+
 #include <aidl/android/hardware/biometrics/fingerprint/BnSession.h>
 #include <aidl/android/hardware/biometrics/fingerprint/ISessionCallback.h>
 #include <android/log.h>
@@ -75,6 +78,7 @@ class Session : public BnSession {
     static AcquiredInfo VendorAcquiredFilter(int32_t info, int32_t* vendorCode);
 
     bool checkSensorLockout();
+    bool consumeReportedCancel();
     void clearLockout(bool clearAttemptCounter);
     void startLockoutTimer(int64_t timeout);
     void lockoutTimerExpired();
@@ -82,6 +86,11 @@ class Session : public BnSession {
     // lockout timer
     bool mIsLockoutTimerStarted = false;
     bool mIsLockoutTimerAborted = false;
+
+    // Cancels whose CANCELED was already reported by cancel(), see consumeReportedCancel().
+    std::mutex mCancelLock;
+    int mReportedCancels = 0;
+    std::chrono::steady_clock::time_point mLastReportedCancel;
 
     // The user ID for which this session was created.
     int32_t mUserId;
